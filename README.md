@@ -1,97 +1,332 @@
-# OpenAI FastAPI Proxy (Simple)
+# OpenAI FastAPI Proxy Server
 
-Two endpoints:
-- `POST /ask` (chat)
-- `POST /embedding` (embeddings)
+A secure FastAPI proxy that hides your OpenAI API key and exposes OpenAI-compatible endpoints for:
 
-## VPS setup
+* Chat
+* Embeddings
+* LangChain / OpenAI SDK usage
 
-1) Put your env vars on the VPS (example):
+The API key stays **only on the server**.
+Teammates can work locally without access to the real key.
+
+---
+
+## Features
+
+* Server-side model enforcement
+* OpenAI-compatible routes
+* Request logging (IP, user, latency)
+* Health check endpoint
+* Optional `.env` loading
+* Works with LangChain / OpenAI SDK
+* Embedding + Chat support
+
+---
+
+## Endpoints
+
+### Health
+
+```
+GET /health
+```
+
+Response:
+
+```
+{"ok": true}
+```
+
+---
+
+### Simple Chat
+
+```
+POST /chat
+```
+
+Request:
+
+```json
+{
+  "question": "Hello"
+}
+```
+
+Response:
+
+```json
+{
+  "answer": "Hi!",
+  "model": "gpt-4o-mini"
+}
+```
+
+---
+
+### Simple Embedding
+
+```
+POST /embedding
+```
+
+Request:
+
+```json
+{
+  "input": "Text to embed"
+}
+```
+
+Response:
+
+```json
+{
+  "vectors": [[...]],
+  "model": "text-embedding-3-small"
+}
+```
+
+Alias:
+
+```
+POST /embeddings
+```
+
+---
+
+## OpenAI-Compatible Endpoints
+
+Use these for LangChain or OpenAI SDK:
+
+| Endpoint               | Purpose    |
+| ---------------------- | ---------- |
+| `/v1/chat/completions` | Chat       |
+| `/v1/embeddings`       | Embeddings |
+
+The model sent by the client is **ignored**.
+Server enforces models using environment variables.
+
+---
+
+## Environment Variables
+
+Set these on your VPS:
 
 ```bash
 export OPENAI_API_KEY="sk-..."
-export OPENAI_CHAT_MODEL="gpt-4o-mini"  
-export OPENAI_EMBED_MODEL="text-embedding-3-small" 
+export OPENAI_CHAT_MODEL="gpt-4o-mini"
+export OPENAI_EMBED_MODEL="text-embedding-3-small"
+export PROXY_LOG_FILE="proxy.log"
 ```
 
-2) Install and run:
+Optional:
+
+```bash
+export DOTENV_FILE=.env
+```
+
+---
+
+## Installation (VPS)
+
+### 1. Clone project
+
+```bash
+git clone <your-repo>
+cd proxy-server-openai-backend
+```
+
+### 2. Create virtual environment
 
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
+```
+
+### 3. Install dependencies
+
+```bash
 pip install -r requirements.txt
+```
+
+### 4. Run server
+
+```bash
 uvicorn main:app --host 0.0.0.0 --port 8000
 ```
 
-Log file defaults to `proxy.log` in the same folder (or set `PROXY_LOG_FILE`).
+---
 
-## Local one-time testing with `.env.example`
+## Running with Docker (Recommended)
 
-If you temporarily put real keys in `.env.example` (not recommended long-term), you can load it like this:
+### Dockerfile
 
-```bash
-export DOTENV_FILE=.env.example
-uvicorn main:app --reload --port 8000
+```dockerfile
+FROM python:3.11-slim
+
+WORKDIR /app
+COPY . .
+
+RUN pip install --no-cache-dir -r requirements.txt
+
+CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]
 ```
 
-Important: remove real keys from `.env.example` before pushing to GitHub.
+### Build & Run
 
-## Calling from local dev
+```bash
+docker build -t openai-proxy .
+docker run -d \
+  -p 8000:8000 \
+  -e OPENAI_API_KEY=sk-... \
+  -e OPENAI_CHAT_MODEL=gpt-4o-mini \
+  -e OPENAI_EMBED_MODEL=text-embedding-3-small \
+  --name openai-proxy \
+  openai-proxy
+```
 
-### `/ask`
+---
+
+## Calling from Local Development
+
+### Chat
 
 ```python
 import requests
 
 r = requests.post(
-    "https://your-domain.com/ask",
+    "https://your-domain.com/chat",
     json={"question": "Hello"},
-    headers={
-        "x-user": "alice"              # optional, helps identify callers in log
-    },
-    timeout=60,
+    headers={"x-user": "alice"},
+    timeout=60
 )
+
 print(r.json())
 ```
 
-### `/embedding`
+---
+
+### Embedding
 
 ```python
 import requests
 
 r = requests.post(
     "https://your-domain.com/embedding",
-    json={"input": "Some text to embed"},
-    headers={
-        "x-user": "alice",
-    },
-    timeout=60,
+    json={"input": "Some text"},
+    headers={"x-user": "alice"},
+    timeout=60
 )
+
 print(len(r.json()["vectors"][0]))
 ```
 
-## Using with LangChain (ChatOpenAI + memory)
+---
 
-Your current `/ask` endpoint is a custom API, so `ChatOpenAI` can't use it directly.
-
-This proxy also exposes OpenAI-compatible routes:
-- `POST /v1/chat/completions`
-- `POST /v1/embeddings`
-
-So you can keep using LangChain (memory, chains, agents) and simply point it at your proxy.
-
-Example:
+## Using with LangChain
 
 ```python
 import os
 from langchain_openai import ChatOpenAI, OpenAIEmbeddings
 
-os.environ["OPENAI_API_KEY"] = "local-dummy"  # required by clients, but NOT used by your proxy
-os.environ["OPENAI_BASE_URL"] = "https://your-domain.com"  # points to your FastAPI proxy
+# Dummy key (required by client but not used)
+os.environ["OPENAI_API_KEY"] = "dummy"
 
-llm = ChatOpenAI(model="ignored-by-proxy")
-emb = OpenAIEmbeddings(model="ignored-by-proxy")
+# Point to your proxy
+os.environ["OPENAI_BASE_URL"] = "https://your-domain.com"
+
+llm = ChatOpenAI(model="ignored")
+embeddings = OpenAIEmbeddings(model="ignored")
 ```
 
-Note: model names are enforced server-side in the proxy using `OPENAI_CHAT_MODEL` and `OPENAI_EMBED_MODEL`.
-# proxy-server-openai-backend
+---
+
+## Logging
+
+Logs are written to:
+
+```
+proxy.log
+```
+
+Format:
+
+```
+timestamp | IP | x-user | METHOD endpoint | status | latency
+```
+
+You can identify:
+
+* Who is using the API
+* Which endpoints are used
+* Response time
+* Errors
+
+---
+
+## Security Best Practices
+
+Recommended for production:
+
+* Run behind **Nginx**
+* Enable **HTTPS**
+* Allow only required ports (80/443)
+* Use firewall:
+
+```bash
+ufw allow 80
+ufw allow 443
+ufw deny 8000
+```
+
+Optional improvements:
+
+* Add API key authentication
+* Rate limiting
+* Per-user quotas
+
+---
+
+## Project Structure
+
+```
+.
+├── main.py
+├── requirements.txt
+├── Dockerfile
+├── README.md
+└── proxy.log
+```
+
+---
+
+## Why This Proxy?
+
+* Teammates don’t see OpenAI keys
+* Centralized billing control
+* Easy monitoring
+* Model control from server
+* Works with existing LangChain code
+
+---
+
+## Health Test
+
+After deployment:
+
+```
+https://your-domain.com/health
+```
+
+Should return:
+
+```
+{"ok": true}
+```
+
+---
+
+## License
+
+Internal / Private use (recommended)
