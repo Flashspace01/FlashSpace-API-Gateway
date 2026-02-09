@@ -120,6 +120,9 @@ export OPENAI_EMBED_MODEL="text-embedding-3-small"
 export PROXY_LOG_FILE="proxy.log"
 ```
 
+Never put a real key in `.env.example`. Keep it as a template only.
+For local testing, put real secrets in a local `.env` file (gitignored).
+
 Optional:
 
 ```bash

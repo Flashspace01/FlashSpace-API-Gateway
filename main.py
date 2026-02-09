@@ -1,7 +1,7 @@
 import os
-import time
 import logging
 from typing import Any
+from pathlib import Path
 
 from fastapi import FastAPI, Request
 from starlette.responses import JSONResponse
@@ -14,12 +14,46 @@ except Exception:
     load_dotenv = None
 
 
-if load_dotenv:
-    dotenv_file = os.getenv("DOTENV_FILE")
-    if dotenv_file:
-        load_dotenv(dotenv_file, override=False)
-    else:
-        load_dotenv(override=False)
+def _fallback_load_env_file(path: Path) -> None:
+    """Minimal .env loader used when python-dotenv isn't installed."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except Exception:
+        return
+
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip().strip('"').strip("'")
+        if key and key not in os.environ:
+            os.environ[key] = value
+
+
+base_dir = Path(__file__).resolve().parent
+
+dotenv_candidates: list[Path] = []
+dotenv_file = os.getenv("DOTENV_FILE")
+if dotenv_file and dotenv_file.strip():
+    p = Path(dotenv_file.strip())
+    if not p.is_absolute():
+        p = base_dir / p
+    dotenv_candidates.append(p)
+
+# Always fall back to .env next to main.py (common local-dev case)
+dotenv_candidates.append(base_dir / ".env")
+
+for candidate in dotenv_candidates:
+    if candidate.exists() and candidate.is_file():
+        if load_dotenv:
+            load_dotenv(candidate, override=False)
+        else:
+            _fallback_load_env_file(candidate)
+        break
 
 
 # --- Config (keep models ONLY on proxy) ---
@@ -29,9 +63,11 @@ EMBED_MODEL = os.getenv("OPENAI_EMBED_MODEL", "text-embedding-3-small")
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
 
 
-
 if not OPENAI_API_KEY:
-    raise RuntimeError("OPENAI_API_KEY is not set")
+    raise RuntimeError(
+        "OPENAI_API_KEY is not set. Set it as an environment variable or put it in a local .env file. "
+        "If your env file is not named .env, set DOTENV_FILE (e.g. DOTENV_FILE=.env.local)."
+    )
 
 LOG_FILE = os.getenv("PROXY_LOG_FILE", "proxy.log")
 
@@ -60,35 +96,11 @@ def openai_error_response(exc: APIStatusError) -> JSONResponse:
     return JSONResponse(status_code=getattr(exc, "status_code", 500), content=payload)
 
 
-def get_client_ip(request: Request) -> str:
-    """Return the best-effort client IP (supports X-Forwarded-For)."""
-    # If behind a reverse proxy (nginx), you can pass X-Forwarded-For.
-    xff = request.headers.get("x-forwarded-for")
-    if xff:
-        return xff.split(",")[0].strip()
+def _client_ip(request: Request) -> str:
+    """Return the connected client IP (no proxy header parsing)."""
     if request.client and request.client.host:
         return request.client.host
     return "unknown"
-
-
-@app.middleware("http")
-async def log_requests(request: Request, call_next):
-    """Log each request to a plaintext log file with timestamp, IP, endpoint and latency."""
-    start = time.time()
-    ip = get_client_ip(request)
-    endpoint = request.url.path
-    method = request.method
-    x_user = request.headers.get("x-user", "-")
-
-    try:
-        response = await call_next(request)
-        ms = int((time.time() - start) * 1000)
-        logger.info(f"{ip} | {x_user} | {method} {endpoint} | {response.status_code} | {ms}ms")
-        return response
-    except Exception as e:
-        ms = int((time.time() - start) * 1000)
-        logger.info(f"{ip} | {x_user} | {method} {endpoint} | 500 | {ms}ms | error={type(e).__name__}")
-        raise
 
 
 class AskRequest(BaseModel):
@@ -104,13 +116,15 @@ class EmbeddingRequest(BaseModel):
 @app.get("/health")
 def health():
     """Simple health check endpoint."""
+    logger.info("handler=/health | event=ok")
     return {"ok": True}
 
 
 @app.post("/chat")
-def ask(payload: AskRequest):
+def ask(payload: AskRequest, request: Request):
     """Simple chat endpoint: accepts a question string and returns a single answer."""
     try:
+        logger.info(f"{_client_ip(request)} | {request.headers.get('x-user','-')} | POST /chat")
         resp = client.chat.completions.create(
             model=CHAT_MODEL,
             messages=[{"role": "user", "content": payload.question}],
@@ -118,13 +132,17 @@ def ask(payload: AskRequest):
         answer = resp.choices[0].message.content
         return {"answer": answer, "model": CHAT_MODEL}
     except APIStatusError as exc:
+        logger.info(
+            f"{_client_ip(request)} | {request.headers.get('x-user','-')} | POST /chat | openai_status={getattr(exc, 'status_code', 'unknown')}"
+        )
         return openai_error_response(exc)
 
 
 @app.post("/embedding")
-def embedding(payload: EmbeddingRequest):
+def embedding(payload: EmbeddingRequest, request: Request):
     """Simple embeddings endpoint: returns raw vectors for the provided input(s)."""
     try:
+        logger.info(f"{_client_ip(request)} | {request.headers.get('x-user','-')} | POST /embedding")
         resp = client.embeddings.create(
             model=EMBED_MODEL,
             input=payload.input,
@@ -133,13 +151,16 @@ def embedding(payload: EmbeddingRequest):
         vectors = [item.embedding for item in resp.data]
         return {"vectors": vectors, "model": EMBED_MODEL}
     except APIStatusError as exc:
+        logger.info(
+            f"{_client_ip(request)} | {request.headers.get('x-user','-')} | POST /embedding | openai_status={getattr(exc, 'status_code', 'unknown')}"
+        )
         return openai_error_response(exc)
 
 
 @app.post("/embeddings")
-def embeddings_alias(payload: EmbeddingRequest):
+def embeddings_alias(payload: EmbeddingRequest, request: Request):
     """Alias for `/embedding` to avoid accidental 404s from clients calling `/embeddings`."""
-    return embedding(payload)
+    return embedding(payload, request)
 
 
 # --- OpenAI-compatible endpoints for LangChain / OpenAI SDKs ---
@@ -156,6 +177,7 @@ async def v1_chat_completions(request: Request):
         return {"error": {"message": "'messages' is required", "type": "invalid_request_error"}}
 
     try:
+        logger.info(f"{_client_ip(request)} | {request.headers.get('x-user','-')} | POST /v1/chat/completions")
         resp = client.chat.completions.create(
             model=CHAT_MODEL,
             messages=messages,
@@ -170,6 +192,9 @@ async def v1_chat_completions(request: Request):
         )
         return resp.model_dump()
     except APIStatusError as exc:
+        logger.info(
+            f"{_client_ip(request)} | {request.headers.get('x-user','-')} | POST /v1/chat/completions | openai_status={getattr(exc, 'status_code', 'unknown')}"
+        )
         return openai_error_response(exc)
 
 
@@ -181,10 +206,14 @@ async def v1_embeddings(request: Request):
         return {"error": {"message": "'input' is required", "type": "invalid_request_error"}}
 
     try:
+        logger.info(f"{_client_ip(request)} | {request.headers.get('x-user','-')} | POST /v1/embeddings")
         resp = client.embeddings.create(
             model=EMBED_MODEL,
             input=body.get("input"),
         )
         return resp.model_dump()
     except APIStatusError as exc:
+        logger.info(
+            f"{_client_ip(request)} | {request.headers.get('x-user','-')} | POST /v1/embeddings | openai_status={getattr(exc, 'status_code', 'unknown')}"
+        )
         return openai_error_response(exc)
