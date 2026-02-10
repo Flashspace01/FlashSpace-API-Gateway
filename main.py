@@ -217,3 +217,5 @@ async def v1_embeddings(request: Request):
             f"{_client_ip(request)} | {request.headers.get('x-user','-')} | POST /v1/embeddings | openai_status={getattr(exc, 'status_code', 'unknown')}"
         )
         return openai_error_response(exc)
+
+
